@@ -1,58 +1,33 @@
-import glob
 import os
 import shutil
 import sys
 from pathlib import Path
 from pprint import pformat
-from tempfile import TemporaryDirectory
 
 import flopy as fp
-# import git
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pooch
+import pyemu
 
 import flopy
-import flopy.utils.binaryfile as bf
 from flopy.utils.sfroutputfile import SfrFile
 
-mpl.rcParams["figure.figsize"] = (11, 8.5)
 
-print(sys.version)
-print(f"numpy version: {np.__version__}")
-print(f"pandas version: {pd.__version__}")
-print(f"matplotlib version: {mpl.__version__}")
-print(f"flopy version: {flopy.__version__}")
-import numpy as np
-# -
 
-# Set name of MODFLOW exe
-#  assumes executable is in users path statement
+# -----------------------------------------------------------------------------
+# Main declarations (paths, MODFLOW exe, run parameters)
+# -----------------------------------------------------------------------------
+
 exe_name = "mf2005"
-
 root = None
-
-data_path =  Path.cwd()
-
-# # #### copy over the example files to the working directory
-# temporary directory
-workspace = 'SDF'
-os.makedirs(workspace,exist_ok= True)
-
+download_model = False
+data_path = Path(os.path.dirname(__file__))
+workspace = os.path.join(os.path.dirname(__file__), "SDF")
+mpl.rcParams["figure.figsize"] = (11, 8.5)
 file_names = [
-    # "test1ss.ba6",
-    # "test1ss.dis",
-    # "test1ss.evt",
-    # "test1ss.gag",
-    # "test1ss.ghb",
-    # "test1ss.lpf",
-    # "test1ss.nam",
-    # "test1ss.oc",
-    # "test1ss.rch",
-    # "test1ss.sfr",
-    # "test1ss.sip",
     "test1tr.ba6",
     "test1tr.dis",
     "test1tr.evt",
@@ -68,133 +43,55 @@ file_names = [
     "test1tr.sip",
     "test1tr.wel",
 ]
-for fname in file_names:
-    pooch.retrieve(
-        url=f"https://github.com/modflowpy/flopy/raw/develop/examples/data/mf2005_test/{fname}",
-        fname=fname,
-        path=data_path / "sdf_base",
-        known_hash=None,
-    )
 
-shutil.copytree(data_path / "sdf_base", workspace, dirs_exist_ok=True)
-print(f"running in directory: {workspace}")
-# -
-
-# ### Load example dataset, skipping the SFR package
-
-m = flopy.modflow.Modflow.load(
-    "test1tr.nam",
-    version="mf2005",
-    exe_name=exe_name,
-    model_ws=workspace,
-)
-
-
-success, buff = m.run_model(silent=True, report=True)
-assert success, pformat(buff)
-
-def write_wel(layer,ids, qs):
-    p1 = [
-
-    '<replace> -1  \n'.replace("<replace>",f"{len(ids)}")]
-    p2 = [
-    '<replace> 0  \n'.replace("<replace>",f"{len(ids)}")]
-
-    p3 = []
-    for kij, q in zip(ids, qs):
-        # k = kij[0]
-        k = layer
-        i = kij[0]
-        j = kij[1]
-        p3.append(f'   {k+1} {i+1} {j+1} {q:0.10f}\n')
-
-    p4 = ['-1\n','-1\n','-1\n']
-    # out = p1 + p2 + p3 + p4
-    out = ''.join(p1 + p2 + p3+p4)
-    # print(out)
-    return out
-
-
-
-def get_flow(ws):
-    # ### Load SFR formated water balance output into pandas dataframe using the `SfrFile` class
-
-    sfr_outfile = os.path.join(ws, "test1tr.flw")
-    sfrout = SfrFile(sfr_outfile)
-    df = sfrout.get_dataframe()
-    df = df.groupby(["row", "column"]).sum().loc[:,['Qout']]
-
-    return df
-
-# number of ensembles:
-nruns = 30
-# number of wells to be randomly sampled from the model grid
+nruns = 200
 nwells = 75
-pump_multiplier = -1000
+pump_multiplier = -100
 base_q = 10
 
-# create an array of random pumping values for ALL wells
-df_runs = pd.DataFrame(index = pd.MultiIndex.from_product([list(range(m.dis.nrow)), list(range(m.dis.ncol))],
-                                                    names=[ "i", "j"]),
-                 data = np.random.random((m.dis.nrow *  m.dis.ncol,nruns)))
-
-
-df_runs = df_runs*pump_multiplier
-
-
-#remove wells with locations at sfr
-sfr = m.sfr
-sfr = pd.DataFrame(sfr.reach_data).loc[:,['i','j']]
-sfrind = pd.MultiIndex.from_frame(sfr)
-df_runs = df_runs.reindex(df_runs.index.difference(sfrind))
-print(df_runs.head())
-
-#in order to have all runs include the pumping from base case:
-df_runs = df_runs-base_q
-
-print(f"number of runs: {nruns}")
-print(f"number of cells: {(m.dis.nrow *  m.dis.ncol)}")
-
-#randomly sample nwells from the model grid
-df_runs_base = df_runs.sample(n=nwells)
-
-# Define >5 different random pumping scenarios
 scenarios = {
-    "Uniform_Low": lambda shape: np.random.uniform(0.1, 0.5, shape),
-    "Uniform_High": lambda shape: np.random.uniform(0.5, 1.0, shape),
     "Normal_Dist": lambda shape: np.abs(np.random.normal(0.5, 0.2, shape)),
-    "Exponential": lambda shape: np.random.exponential(0.5, shape),
-    "Beta_Dist": lambda shape: np.random.beta(2, 5, shape),
-    "Gamma_Dist": lambda shape: np.random.gamma(2, 0.2, shape)
 }
 
 
-cwd = os.getcwd()
+def write_wel(layer, ids, qs):
+    p1 = [
+        "<replace> -1  \n".replace("<replace>", f"{len(ids)}"),
+    ]
+    p2 = [
+        "<replace> 0  \n".replace("<replace>", f"{len(ids)}"),
+    ]
 
-#randomly sample nwells from the model grid
+    p3 = []
+    for kij, q in zip(ids, qs):
+        k = layer
+        i = kij[0]
+        j = kij[1]
+        p3.append(f"   {k+1} {i+1} {j+1} {q:0.10f}\n")
 
-# df_runs = df_runs.sample(n = nwells)
+    p4 = ["-1\n", "-1\n", "-1\n"]
+    out = "".join(p1 + p2 + p3 + p4)
+    return out
 
-print(f"df_runs:{df_runs.head()}")
-# os.chdir(runpath)
 
-def run_a_well_just(layer, cellid, newq,  i):
-    # print(f'running layer = {layer}, cellid = {cellid}\r', end='')
-    with open(os.path.join(workspace , 'test1tr.wel'),'w') as ofp:
+def get_flow(ws):
+    sfr_outfile = os.path.join(ws, "test1tr.flw")
+    sfrout = SfrFile(sfr_outfile)
+    df = sfrout.get_dataframe()
+    df = df.groupby(["row", "column"]).sum().loc[:, ["Qaquifer"]]
+    return df
+
+
+def run_a_well_just(layer, cellid, newq, i, workspace, cwd):
+    with open(os.path.join(workspace, "test1tr.wel"), "w") as ofp:
         ofp.write(write_wel(layer, cellid, newq))
+    ws = os.path.abspath(workspace)
     os.chdir(workspace)
-    os.system('mf2005 test1tr.nam > nul')
+    os.system("mf2005 test1tr.nam > nul")
     os.chdir(cwd)
-    sfq  = get_flow(workspace)
+    sfq = get_flow(ws)
     sfq.columns = [i]
-    sfq = sfq/newq.sum()
-
     return sfq
-
-#base sfr flows with q = base_q
-base = run_a_well_just(0, df_runs_base.index, df_runs_base.iloc[:,0].values*0-base_q, 0)
-print(base.head())
-
 
 
 def calculate_k_and_sdf(Q, S, lambda_reg=1e-3):
@@ -203,88 +100,221 @@ def calculate_k_and_sdf(Q, S, lambda_reg=1e-3):
     """
     N = Q.shape[1]
 
-    # Center the matrices
     Q_tilde = np.mean(Q, axis=1, keepdims=True)
     S_tilde = np.mean(S, axis=1, keepdims=True)
     Q_diff = Q - Q_tilde
     S_diff = S - S_tilde
 
-    # Compute Covariance Matrices
-    C_QQ = (1 / N) * (Q_diff @ Q_diff.T)
-    C_SQ = (1 / N) * (S_diff @ Q_diff.T)
+    Q = np.sqrt(1 / (N - 1)) * Q_diff
+    S = np.sqrt(1 / (N - 1)) * S_diff
 
-    # 5. Add Ridge Regularization to stabilize the inversion
-    # This prevents extreme values by penalizing large coefficients in K
-    ridge = lambda_reg * np.trace(C_QQ) / Q.shape[0] * np.eye(C_QQ.shape[0])
+    # full_matrices=False: Vh is (k, n) with k=min(m,n), same length as Sq — required for sv_mask
+    Uq, Sq, Vq = np.linalg.svd(Q, full_matrices=False)
 
-    # Solve for K: K = C_SQ * inv(C_QQ + ridge)
-    K = C_SQ @ np.linalg.inv(C_QQ + ridge)
+    # sv_mask = Sq / Sq[0] > 0.3
+    # Sq = Sq[sv_mask]
+    # Uq = Uq[:, sv_mask]
+    # Vq = Vq[sv_mask, :]
 
-    # 6. Get SDF for every cell
+    # Q = Uq @ diag(Sq) @ Vq  (numpy: Vq is Vh). Moore–Penrose: Q+ = Vq.T @ Σ+ @ Uq.T
+    # Truncate singular triplets by cumulative energy in **Sq** (do not overwrite response matrix S).
+    threshold = 0.85
+    squared_sq = Sq**2
+    total_energy = np.sum(squared_sq)
+    cumulative_energy = np.cumsum(squared_sq) / total_energy
+    k_e = int(np.searchsorted(cumulative_energy, threshold)) + 1
+    k_e = max(1, min(k_e, len(Sq)))
+    Sq = Sq[:k_e]
+    Uq = Uq[:, :k_e]
+    Vq = Vq[:k_e, :]
+
+    sq_plus = 1.0 / Sq
+    q_pinv = Vq.T @ np.diag(sq_plus) @ Uq.T
+    K = S @ q_pinv
+
     SDF = np.sum(K, axis=0)
 
     return K, SDF
 
-# Loop through scenarios
-for name, func in scenarios.items():
-    print(f"\n--- Processing Scenario: {name} ---")
 
-    # Generate random values for this scenario
-    random_vals = func((nwells, nruns))
-    df_runs_i = pd.DataFrame(index=df_runs_base.index, data=random_vals)
+def generate_gaussian_field(x, y, correlation_length, std, names, nreal=5):
+    if names is None:
+        names = [f"par{i}" for i in range(len(x))]
 
-    # Plot the distribution of the random pumping values for this scenario
-    fig_dist, ax_dist = plt.subplots(figsize=(6, 4))
-    df_runs_i.values.flatten()
-    ax_dist.hist(df_runs_i.values.flatten(), bins=30, color='skyblue', edgecolor='black')
-    ax_dist.set_title(f"Pumping Distribution: {name}")
-    ax_dist.set_xlabel("Random Value Multiplier")
-    ax_dist.set_ylabel("Frequency")
-    plt.savefig(f'Dist_{name}.png')
-    plt.close(fig_dist)
-    print(f"Saved distribution plot: Dist_{name}.png")
+    tmp_pst = pyemu.pst_utils.generic_pst(names)
+    tmp_pst.parameter_data["partrans"] = "none"
+    tmp_pst.parameter_data["parval1"] = 0.0
 
-    df_runs_i = df_runs_i * pump_multiplier - base_q
+    v = pyemu.geostats.ExpVario(a=correlation_length, contribution=std)
+    gs = pyemu.geostats.GeoStruct(variograms=v)
+    cov = gs.covariance_matrix(x, y, names=names)
+    pe = pyemu.ParameterEnsemble.from_gaussian_draw(
+        pst=tmp_pst,
+        cov=cov,
+        num_reals=nreal,
+    )
+    df = pe._df
 
-    # Base sfr flows with q = -base_q (calculated once or per scenario if base changes)
-    base = run_a_well_just(0, df_runs_i.index, df_runs_i.iloc[:, 0].values * 0 - base_q, 0)
+    if 0:  # todo: remove
+        arr = df.values
+        mask = arr < 0
+        neg_values = arr[mask]
 
-    depl_all = []
-    lay = 0
-    for c, q in df_runs_i.items():
-        flowq = run_a_well_just(lay, df_runs_i.index, q, i=c)
-        depl_all.append(flowq)
+        a1 = max(neg_values)
+        b1 = min(neg_values)
+        a2 = 0
+        b2 = -1 * (1 - 1e-4)
+        x_new = a2 + (neg_values - a1) * (b2 - a2) / (b1 - a1)
+        arr[mask] = x_new
+        arr = arr + 1
+        df = pd.DataFrame(arr, columns=df.columns)
+        del pe, tmp_pst, cov, gs, v, arr, mask, x_new
+    return df
 
-    S = pd.concat(depl_all, axis=1)
-    S = S.add(base.loc[:, 0], axis='index')
 
-    Q_vals = df_runs_i.copy()
-    # print(S.head())
-    # print(Q_vals.head())
-    # Calculate SDF
-    # K_matrix, cell_SDFs = calculate_k_and_sdf(Q_vals.values, S.values)
+def main():
 
-    # Example usage with the updated function:
-    K_matrix, cell_SDFs = calculate_k_and_sdf(Q_vals.values, S.values, lambda_reg=1e-2)
-    qp = pd.DataFrame(index=df_runs_i.index, columns=["S"], data=cell_SDFs)
+    os.makedirs(workspace, exist_ok=True)
 
-    print(qp.describe())
-    hi = np.percentile(qp.values, 95)
-    lo = np.percentile(qp.values, 5)
-    # Prepare for plotting
-    zeros = np.zeros((m.dis.nrow, m.dis.ncol))*np.nan
-    zeros[qp.reset_index().i.values, qp.reset_index().j.values] = qp.loc[:, 'S'].values
+    if download_model:
+        for fname in file_names:
+            pooch.retrieve(
+                url=f"https://github.com/modflowpy/flopy/raw/develop/examples/data/mf2005_test/{fname}",
+                fname=fname,
+                path=data_path / "sdf_base",
+                known_hash=None,
+            )
 
-    # Plotting SDF Map
-    fig, ax = plt.subplots(1, 1, figsize=(9, 8))
-    mm = fp.plot.PlotMapView(model=m, ax=ax)
-    mm.plot_bc('SFR', plotAll=True, color='blue')
-    cb = mm.plot_array(zeros, vmin=lo, vmax=hi, cmap='magma')
-    mm.plot_grid(lw=0.5, color="0.5")
-    ax.set_title(f"SDF Map - Scenario: {name}")
-    plt.colorbar(cb, ax=ax)
-    ax.axis('off')
+    shutil.copytree(data_path / "sdf_base", workspace, dirs_exist_ok=True)
+    print(f"running in directory: {workspace}")
 
-    plt.savefig(f'SDF_{name}.png')
-    print(f"Saved: SDF_{name}.png")
-    plt.close(fig)
+    m = flopy.modflow.Modflow.load(
+        "test1tr.nam",
+        version="mf2005",
+        exe_name=exe_name,
+        model_ws=workspace,
+    )
+
+    success, buff = m.run_model(silent=True, report=True)
+    assert success, pformat(buff)
+
+    x_centers = m.modelgrid.xcellcenters
+    y_centers = m.modelgrid.ycellcenters
+    index=pd.MultiIndex.from_product(
+            [list(range(m.dis.nrow)), list(range(m.dis.ncol))],
+            names=["i", "j"],
+        )
+    ii = index.get_level_values("i").to_numpy(dtype=np.intp, copy=False)
+    jj = index.get_level_values("j").to_numpy(dtype=np.intp, copy=False)
+    cx = x_centers[ii, jj]
+    cy = y_centers[ii, jj]
+    ibound = m.bas6.ibound.array[0,ii,jj]
+    # create a function that compute cell center coordinates
+
+
+    gaussian_fields = generate_gaussian_field(cx,
+                                              cy,
+                                            50000.0,
+                                            1.0, None, nruns)
+    random_vals = gaussian_fields.values.T 
+    
+    mu, sigma = 0.5, 0.2 # roughly between [0,1] 
+    random_vals = mu + sigma * random_vals
+    random_vals = np.clip(random_vals, 1e-4, 1)
+    random_vals = ibound[:,np.newaxis] * random_vals
+    #plt.scatter(cx, cy, c = random_vals[:,0])
+    df_runs = pd.DataFrame(index=index,
+        data= random_vals #np.random.random((m.dis.nrow * m.dis.ncol, nruns)),
+    )
+    df_runs = df_runs * pump_multiplier
+
+    sfr = m.sfr
+    sfr = pd.DataFrame(sfr.reach_data).loc[:, ["i", "j"]]
+    _sfrind = pd.MultiIndex.from_frame(sfr)
+    print(df_runs.head())
+
+    print(f"number of runs: {nruns}")
+    print(f"number of cells: {(m.dis.nrow * m.dis.ncol)}")
+
+    df_runs_base = df_runs
+    cwd = os.path.dirname(os.path.abspath(__file__))
+
+    print(f"df_runs:{df_runs.head()}")
+
+    base = run_a_well_just(
+        0,
+        df_runs_base.index,
+        df_runs_base.iloc[:, 0].values * 0 - base_q,
+        0,
+        workspace,
+        cwd,
+    )
+    print(base.head())
+
+    for name, func in scenarios.items():
+        print(f"\n--- Processing Scenario: {name} ---")
+
+        df_runs_i = df_runs.copy()
+
+        fig_dist, ax_dist = plt.subplots(figsize=(6, 4))
+        df_runs_i.values.flatten()
+        ax_dist.hist(df_runs_i.values.flatten(), bins=30, color="skyblue", edgecolor="black")
+        ax_dist.set_title(f"Pumping Distribution: {name}")
+        ax_dist.set_xlabel("Random Value Multiplier")
+        ax_dist.set_ylabel("Frequency")
+        plt.savefig(f"Dist_{name}.png")
+        plt.close(fig_dist)
+        print(f"Saved distribution plot: Dist_{name}.png")
+
+        #df_runs_i = df_runs_i * pump_multiplier - base_q
+
+        # base = run_a_well_just(
+        #     0,
+        #     df_runs_i.index,
+        #     df_runs_i.iloc[:, 0].values * 0 - base_q,
+        #     0,
+        #     workspace,
+        #     cwd,
+        # )
+
+        depl_all = []
+        lay = 0
+        for c, q in df_runs_i.items():
+            flowq = run_a_well_just(lay, df_runs_i.index, q, i=c, workspace=workspace, cwd=cwd)
+            depl_all.append(flowq)
+
+        S = pd.concat(depl_all, axis=1)
+
+        Q_vals = df_runs_i.copy()
+        K_matrix, cell_SDFs = calculate_k_and_sdf(Q_vals.values, S.values, lambda_reg=1e-2)
+
+        # c = K_matrix.sum(axis = 0)
+        # plt.figure()
+        # plt.imshow(c.reshape(m.nrow, m.ncol))
+        # plt.scatter(sfr['j'], sfr['i'])
+
+        qp = pd.DataFrame(index=df_runs_i.index, columns=["S"], data=cell_SDFs)
+
+        print(qp.describe())
+        hi = np.percentile(qp.values, 95)
+        lo = np.percentile(qp.values, 5)
+        zeros = np.zeros((m.dis.nrow, m.dis.ncol)) * np.nan
+        zeros[qp.reset_index().i.values, qp.reset_index().j.values] = qp.loc[:, "S"].values
+
+        fig, ax = plt.subplots(1, 1, figsize=(9, 8))
+        mm = fp.plot.PlotMapView(model=m, ax=ax)
+        mm.plot_bc("SFR", plotAll=True, color="blue")
+        cb = mm.plot_array(zeros, vmin=lo, vmax=hi, cmap="magma")
+        mm.plot_grid(lw=0.5, color="0.5")
+        ax.set_title(f"SDF Map - Scenario: {name}")
+        plt.colorbar(cb, ax=ax)
+        mm.plot_bc("SFR", plotAll=True, color="blue", alpha=0.5)
+        ax.axis("off")
+
+        plt.savefig(f"SDF_{name}.png")
+        print(f"Saved: SDF_{name}.png")
+        plt.close(fig)
+
+
+if __name__ == "__main__":
+    main()
