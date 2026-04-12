@@ -214,9 +214,19 @@ def main():
 
     gaussian_fields = generate_gaussian_field(cx,
                                               cy,
-                                            50000.0,
+                                            1000000.0,
                                             1.0, None, nruns)
-    random_vals = gaussian_fields.values.T 
+    random_vals = gaussian_fields.values.T                                         
+    # # Fourier random fields
+    v = pyemu.utils.geostats.ExpVario(a=75000, contribution=1.0)
+    gs = pyemu.utils.geostats.GeoStruct(variograms=v, nugget=0.0)
+    ss = pyemu.utils.geostats.SpecSim2d(delx=m.dis.delr.array, dely=m.dis.delc.array, geostruct=gs)
+    fields = ss.draw_arrays(num_reals=nruns, mean_value=0)
+    fields = fields.reshape(nruns, -1)
+    random_vals = fields.T
+
+    #
+    
     
     mu, sigma = 0.5, 0.2 # roughly between [0,1] 
     random_vals = mu + sigma * random_vals
